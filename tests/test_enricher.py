@@ -647,3 +647,22 @@ def test_gemini_repairs_missing_blog_block_without_repeating_chinese(monkeypatch
     assert "blocks.1.title: missing" in caplog.text
     assert "private draft" not in caplog.text
     assert list(item.processing.artifacts) == ["zh", "en"]
+
+
+def test_legacy_gemini_chain_keeps_array_contract(monkeypatch):
+    from src.ai.client import GeminiClient
+
+    monkeypatch.setattr(GeminiClient, "supports_json_schema", False)
+    article = {"title": "Blog", "blocks": [
+        {"id": name, "title": name, "content": "Article text"}
+        for name in ("background", "solution", "takeaway")
+    ]}
+    enricher, generate = _gemini_enricher(monkeypatch, [article, article], fallback=True)
+    item = make_item()
+    item.profile = item.processing.classification.profile = "tech-blog"
+    asyncio.run(enricher._enrich_item(item))
+    for request in generate.await_args_list:
+        config = request.kwargs["config"]
+        assert "response_json_schema" not in config.model_fields_set
+        assert '"blocks": [' in config.system_instruction
+    assert list(item.processing.artifacts) == ["zh", "en"]

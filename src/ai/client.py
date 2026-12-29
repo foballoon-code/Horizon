@@ -440,7 +440,8 @@ class AzureOpenAIClient(_OpenAIChatClient):
 class GeminiClient(AIClient):
     """Client for Google Gemini models."""
 
-    supports_json_schema = True
+    # Older SDK releases accept only response_mime_type for this path.
+    supports_json_schema = "response_json_schema" in types.GenerateContentConfig.model_fields
 
     def __init__(self, config: AIConfig):
         """Initialize Gemini client.
@@ -503,7 +504,7 @@ class GeminiClient(AIClient):
                 temperature=temperature,
                 max_output_tokens=max_tokens,
                 response_mime_type="application/json",
-                response_json_schema=response_json_schema,
+                **({"response_json_schema": response_json_schema} if response_json_schema else {}),
             )
         )
         try:
@@ -689,7 +690,9 @@ class ChainedAIClient(AIClient):
         client_factory: Optional[Any] = None,
     ):
         self.configs = configs
-        self.supports_json_schema = all(c.provider == AIProvider.GEMINI for c in configs)
+        self.supports_json_schema = GeminiClient.supports_json_schema and all(
+            c.provider == AIProvider.GEMINI for c in configs
+        )
         self._client_factory = client_factory or _create_single_client
         self._client_cache: Dict[int, AIClient] = {}
         # Allow tests to inject pre-built clients directly
