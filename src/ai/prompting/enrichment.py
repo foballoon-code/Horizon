@@ -29,6 +29,33 @@ def artifact_language_suffix(language: str) -> str:
     return f"\n\n# Target language\n\nWrite the complete artifact in {target}."
 
 
+def tool_plan_schema(allowed: dict[str, set[str]]) -> dict:
+    """Require an explicit array, including when no lookup is needed."""
+    tools = sorted(set().union(*allowed.values()))
+    arguments = {"query": {"type": "string"}}
+    if "history_search" in tools:
+        arguments["days"] = {"type": "integer", "minimum": 1, "maximum": 365}
+    request = {
+        "type": "object", "additionalProperties": False,
+        "required": ["block_id", "tool", "arguments", "purpose"],
+        "properties": {
+            "block_id": {"type": "string", "enum": [k for k, v in allowed.items() if v]},
+            "tool": {"type": "string", "enum": tools},
+            "arguments": {
+                "type": "object", "properties": arguments,
+                "required": ["query"], "additionalProperties": False,
+            },
+            "purpose": {"type": "string"},
+        },
+    }
+    return {
+        "type": "object", "required": ["tool_requests"], "additionalProperties": False,
+        "properties": {
+            "tool_requests": {"type": "array", "items": request, "maxItems": MAX_TOOL_REQUESTS},
+        },
+    }
+
+
 def tool_planning_prompt(blocks: list[ProfileBlock]) -> str:
     catalog = "\n".join(
         f"- Block `{block.id}` is {'optional' if block.optional else 'required'}; "

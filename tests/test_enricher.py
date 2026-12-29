@@ -594,7 +594,11 @@ def test_gemini_artifact_schema_scopes_citations_across_languages(monkeypatch, f
     asyncio.run(enricher._enrich_item(item))
 
     planning, *drafts = [call.kwargs for call in generate.await_args_list]
-    assert planning["config"].response_json_schema is None
+    plan_schema = planning["config"].response_json_schema
+    assert plan_schema["required"] == ["tool_requests"]
+    requests = plan_schema["properties"]["tool_requests"]
+    assert requests["maxItems"] == 3 and requests.get("minItems", 0) == 0
+    assert requests["items"]["properties"]["block_id"]["enum"] == ["background", "impact"]
     assert [d["model"] for d in drafts] == (
         ["primary", "backup", "primary"] if fallback else ["primary", "primary"]
     )
@@ -666,3 +670,18 @@ def test_legacy_gemini_chain_keeps_array_contract(monkeypatch):
         assert "response_json_schema" not in config.model_fields_set
         assert '"blocks": [' in config.system_instruction
     assert list(item.processing.artifacts) == ["zh", "en"]
+
+
+def test_gemini_retries_missing_tool_requests_before_publication(monkeypatch, caplog):
+    enricher, generate = _gemini_enricher(monkeypatch, [{}, {"tool_requests": []}])
+    enricher.tools.execute = AsyncMock()
+    plan = asyncio.run(enricher._plan_and_execute_tools(
+        make_item(), PROFILES.get("tech-news"), "No external evidence needed.",
+    ))
+    assert plan == []
+    assert generate.await_count == 2
+    for request in generate.await_args_list:
+        schema = request.kwargs["config"].response_json_schema
+        assert schema["required"] == ["tool_requests"]
+    assert "tool_requests: missing" in caplog.text
+    enricher.tools.execute.assert_not_awaited()

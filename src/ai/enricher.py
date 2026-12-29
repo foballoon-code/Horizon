@@ -27,6 +27,7 @@ from .prompting.enrichment import (
     artifact_prompt,
     artifact_schema,
     item_context,
+    tool_plan_schema,
     tool_planning_prompt,
     tool_results_text,
 )
@@ -115,6 +116,7 @@ class ContentEnricher:
         concurrency: int = 1,
     ):
         self.client = ai_client
+        self._structured = getattr(ai_client, "supports_json_schema", False) is True
         self.profiles = profiles
         self.languages = languages
         self.console = console or Console(stderr=True)
@@ -232,9 +234,8 @@ class ContentEnricher:
 
         # Keep the article and evidence in the user message. Only the suffix
         # changes across languages, so providers can reuse the entire prefix.
-        structured = getattr(self.client, "supports_json_schema", False) is True
-        schema = artifact_schema(profile, tool_results) if structured else None
-        system = artifact_prompt(profile, structured=structured)
+        schema = artifact_schema(profile, tool_results) if self._structured else None
+        system = artifact_prompt(profile, structured=self._structured)
         prefix = context + "\n\n# Tool results\n\n" + tool_results_text(tool_results)
 
         def validate(generated: GeneratedArtifact) -> None:
@@ -324,6 +325,7 @@ class ContentEnricher:
             user=context,
             error_message="Invalid enrichment tool plan",
             validator=validate_tool_plan,
+            schema=tool_plan_schema(allowed) if self._structured else None,
         )
 
         results = []
