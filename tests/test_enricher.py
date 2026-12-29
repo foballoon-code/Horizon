@@ -553,3 +553,97 @@ def test_history_search_reuses_one_call_for_both_languages(tmp_path, monkeypatch
         assert artifact.sources[0].url == "https://example.com/preview"
         assert artifact.sources[0].title.startswith("2026-04-01")
         assert artifact.blocks[-1].source_refs == ["tool-1-1"]
+
+
+def _gemini_enricher(monkeypatch, responses, *, fallback=False):
+    from src.ai.client import ChainedAIClient, GeminiClient
+    from src.models import AIConfig
+
+    monkeypatch.setenv("TEST_GEMINI_KEY", "fake")
+    generate = AsyncMock(side_effect=[
+        r if isinstance(r, Exception) else SimpleNamespace(text=json.dumps(r))
+        for r in responses
+    ])
+    sdk = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+    monkeypatch.setattr("src.ai.client.genai.Client", lambda **kwargs: sdk)
+    configs = [
+        AIConfig(provider="gemini", model=name, api_key_env="TEST_GEMINI_KEY")
+        for name in ("primary", "backup")
+    ]
+    client = ChainedAIClient(configs) if fallback else GeminiClient(configs[0])
+    return ContentEnricher(client, PROFILES, ["zh", "en"], tools=FakeTools()), generate
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_gemini_artifact_schema_scopes_citations_across_languages(monkeypatch, fallback):
+    from google.genai.errors import ServerError
+
+    responses = [{"tool_requests": [{
+        "block_id": "background", "tool": "web_search",
+        "arguments": {"query": "project architecture"}, "purpose": "Check the design",
+    }]}]
+    if fallback:
+        responses.append(ServerError(503, {"error": {"code": 503, "status": "UNAVAILABLE"}}))
+    for title in ("架构发布", "Release"):
+        responses.append({"title": title, "blocks": {
+            "background": {"title": "History", "content": "Context", "source_refs": ["tool-1-1"]},
+            "summary": {"title": "News", "content": title},
+        }})
+    enricher, generate = _gemini_enricher(monkeypatch, responses, fallback=fallback)
+    item = make_item()
+    asyncio.run(enricher._enrich_item(item))
+
+    planning, *drafts = [call.kwargs for call in generate.await_args_list]
+    assert planning["config"].response_json_schema is None
+    assert [d["model"] for d in drafts] == (
+        ["primary", "backup", "primary"] if fallback else ["primary", "primary"]
+    )
+    for draft in drafts:
+        blocks = draft["config"].response_json_schema["properties"]["blocks"]
+        assert set(blocks["required"]) == {"summary", "background"}
+        fields = blocks["properties"]
+        assert "source_refs" not in fields["summary"]["properties"]
+        assert "source_refs" not in fields["impact"]["properties"]
+        assert fields["background"]["properties"]["source_refs"]["items"]["enum"] == ["tool-1-1"]
+    for lang, title in (("zh", "架构发布"), ("en", "Release")):
+        artifact = item.processing.artifacts[lang]
+        assert artifact.title == title
+        assert [block.id for block in artifact.blocks] == ["summary", "background"]
+        assert artifact.blocks[0].primary and artifact.blocks[0].content == title
+        assert artifact.blocks[1].source_refs == ["tool-1-1"]
+        assert [source.id for source in artifact.sources] == ["tool-1-1"]
+
+
+@pytest.mark.parametrize("invalid", [{"id": "background"}, {"source_refs": ["tool-99-1"]}])
+def test_gemini_rejects_conflicting_block_id_and_unknown_citation(monkeypatch, invalid):
+    bad = {"title": "Release", "blocks": {
+        "summary": {"title": "News", "content": "Release", **invalid},
+        "background": {"title": "History", "content": "Context"},
+    }}
+    enricher, generate = _gemini_enricher(monkeypatch, [{"tool_requests": []}, bad, bad])
+    item = make_item()
+    with pytest.raises(ValueError, match="Invalid enrichment artifact"):
+        asyncio.run(enricher._enrich_item(item))
+    assert generate.await_count == 3
+    assert not item.processing.artifacts
+
+
+def test_gemini_repairs_missing_blog_block_without_repeating_chinese(monkeypatch, caplog):
+    blocks = {name: {"title": name, "content": "Blog text"}
+              for name in ("background", "solution", "takeaway")}
+    article = {"title": "Blog", "blocks": blocks}
+    invalid = {"title": "Blog", "blocks": {**blocks, "solution": {"content": "private draft"}}}
+    enricher, generate = _gemini_enricher(monkeypatch, [article, invalid, article])
+    item = make_item()
+    item.profile = item.processing.classification.profile = "tech-blog"
+    asyncio.run(enricher._enrich_item(item))
+
+    assert generate.await_count == 3
+    for request in generate.await_args_list:
+        schema = request.kwargs["config"].response_json_schema["properties"]["blocks"]
+        assert schema["required"] == list(blocks)
+        assert "summary" not in schema["properties"]
+    assert "language `en`" in generate.await_args.kwargs["contents"]
+    assert "blocks.1.title: missing" in caplog.text
+    assert "private draft" not in caplog.text
+    assert list(item.processing.artifacts) == ["zh", "en"]

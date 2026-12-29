@@ -65,14 +65,47 @@ Return valid JSON only. Request no more than {MAX_TOOL_REQUESTS} calls:
 Return {{"tool_requests": []}} when the supplied content is sufficient."""
 
 
-def artifact_prompt(profile: LoadedProfile) -> str:
+def artifact_schema(profile: LoadedProfile, results: list[ToolResult]) -> dict:
+    """Use named properties so each section can have its own citation allowlist."""
+    sections = {}
+    required = []
+    for block in profile.definition.enrichment.blocks:
+        refs = [
+            f"{result.request_id}-{i}"
+            for result in results if result.block_id == block.id
+            for i in range(1, len(result.results) + 1)
+        ]
+        fields = {"title": {"type": "string"}, "content": {"type": "string"}}
+        if refs:
+            fields["source_refs"] = {
+                "type": "array", "items": {"type": "string", "enum": refs}
+            }
+        sections[block.id] = {
+            "type": "object", "properties": fields, "required": ["title", "content"],
+            "additionalProperties": False,
+        }
+        if not block.optional:
+            required.append(block.id)
+    return {
+        "type": "object", "required": ["title", "blocks"], "additionalProperties": False,
+        "properties": {
+            "title": {"type": "string"},
+            "blocks": {
+                "type": "object", "properties": sections, "required": required,
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+def artifact_prompt(profile: LoadedProfile, *, structured: bool = False) -> str:
     """Keep trusted instructions identical across items and output languages."""
     block_contract = "\n".join(
         f"- `{block.id}`"
         + (" optional" if block.optional else " required")
         for block in profile.definition.enrichment.blocks
     )
-    return f"""{profile.enrichment_prompt}
+    instructions = f"""{profile.enrichment_prompt}
 
 # Grounding rules
 
@@ -82,20 +115,30 @@ def artifact_prompt(profile: LoadedProfile) -> str:
 # Block contract
 
 Generate only these blocks:
-{block_contract}
+{block_contract}"""
+
+    if structured:
+        return instructions + """
+
+Return the localized title and a blocks object keyed by the exact block IDs above.
+Write a nonempty localized title and content for each included block. Omit unused optional blocks.
+Use each tool result only in its assigned block. Cite external claims in that block's source_refs
+using exact result IDs. Omit source_refs when there are no assigned results."""
+
+    return instructions + """
 
 Return valid JSON only:
-{{
+{
   "title": "<localized artifact title>",
   "blocks": [
-    {{
+    {
       "id": "<configured block ID>",
       "title": "<short localized heading>",
       "content": "<content>",
       "source_refs": []
-    }}
+    }
   ]
-}}
+}
 
 Emit each block at most once. Omit optional blocks when there is no useful content.
 Use each tool result only in its assigned block, never in the title or another block.

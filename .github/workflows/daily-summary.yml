@@ -53,6 +53,10 @@ jobs:
       - name: Run Horizon
         env:
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+          # Both free-tier models allow 15 request starts per minute.
+          HORIZON_GEMINI_INTERVAL: "4.2"
+          HORIZON_GEMINI_TIMEOUT: "60"
+          HORIZON_WEB_SEARCH_TIMEOUT: "12"
         run: |
           if [[ -z "$GOOGLE_API_KEY" ]]; then
             echo "::error::Add GOOGLE_API_KEY under Settings > Secrets and variables > Actions."

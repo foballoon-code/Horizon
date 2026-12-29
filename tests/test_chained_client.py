@@ -455,3 +455,22 @@ def test_pipeline_preserves_batch_settings_with_provider_chain(tmp_path, monkeyp
     assert peak == {"analysis": 3, "enrichment": 2}
     assert delays == [1.25] * 4
     assert enriched.succeeded_count == 5
+
+
+def test_gemini_spaces_concurrent_requests_per_model(monkeypatch):
+    monkeypatch.setenv("K", "fake")
+    monkeypatch.setenv("HORIZON_GEMINI_INTERVAL", "0.02")
+    client = GeminiClient(_make_config(AIProvider.GEMINI))
+    starts = []
+
+    async def record(**kwargs):
+        starts.append(asyncio.get_running_loop().time())
+        return SimpleNamespace(text="{}")
+
+    async def run():
+        await asyncio.gather(*(client.complete("sys", "usr") for _ in range(3)))
+
+    monkeypatch.setattr(client.client.aio.models, "generate_content", record)
+    asyncio.run(run())
+    assert len(starts) == 3
+    assert all(b - a >= 0.015 for a, b in zip(starts, starts[1:]))

@@ -25,6 +25,7 @@ from .prompting.enrichment import (
     MAX_TOOL_REQUESTS,
     artifact_language_suffix,
     artifact_prompt,
+    artifact_schema,
     item_context,
     tool_planning_prompt,
     tool_results_text,
@@ -52,6 +53,19 @@ class ToolPlan(BaseModel):
 class GeneratedArtifact(BaseModel):
     title: str
     blocks: list[ContentBlock]
+
+    @field_validator("blocks", mode="before")
+    @classmethod
+    def unpack_named_blocks(cls, value: Any) -> Any:
+        """Convert a schema-constrained object to the existing list for validation."""
+        if not isinstance(value, dict):
+            return value
+        blocks = []
+        for name, fields in value.items():
+            if not isinstance(fields, dict) or fields.get("id", name) != name:
+                raise ValueError("Each named block must be an object with a matching ID")
+            blocks.append({**fields, "id": name})
+        return blocks
 
     @field_validator("title")
     @classmethod
@@ -134,6 +148,7 @@ class ContentEnricher:
         user: str,
         error_message: str,
         validator: Optional[Callable[[ModelT], None]] = None,
+        schema: dict | None = None,
     ) -> ModelT:
         validation_error: Optional[Exception] = None
         for attempt in range(2):
@@ -142,6 +157,8 @@ class ContentEnricher:
                 "user": user,
                 "temperature": 0,
             }
+            if schema is not None:
+                request["response_json_schema"] = schema
             response = await self._complete(**request)
             parsed = parse_json_response(response)
             try:
@@ -151,6 +168,14 @@ class ContentEnricher:
                 return result
             except (ValidationError, ValueError) as exc:
                 validation_error = exc
+                if isinstance(exc, ValidationError):
+                    issue = exc.errors(include_input=False, include_url=False)[0]
+                    field = ".".join(map(str, issue["loc"])) or "response"
+                    detail = f"{field}: {issue['type']}"
+                else:
+                    # Log the contract failure without including arbitrary model output.
+                    detail = str(exc).partition(":")[0] if model is GeneratedArtifact else "invalid plan"
+                logger.warning("%s (attempt %d/2): %s", error_message, attempt + 1, detail)
                 user += (
                     "\n\nYour previous response did not satisfy the output contract. "
                     f"Validation error: {exc}. Return only a corrected JSON object."
@@ -207,7 +232,9 @@ class ContentEnricher:
 
         # Keep the article and evidence in the user message. Only the suffix
         # changes across languages, so providers can reuse the entire prefix.
-        system = artifact_prompt(profile)
+        structured = getattr(self.client, "supports_json_schema", False) is True
+        schema = artifact_schema(profile, tool_results) if structured else None
+        system = artifact_prompt(profile, structured=structured)
         prefix = context + "\n\n# Tool results\n\n" + tool_results_text(tool_results)
 
         def validate(generated: GeneratedArtifact) -> None:
@@ -220,8 +247,9 @@ class ContentEnricher:
                 GeneratedArtifact,
                 system=system,
                 user=prefix + artifact_language_suffix(language),
-                error_message="Invalid enrichment artifact",
+                error_message=f"Invalid enrichment artifact ({profile.definition.id}, {language})",
                 validator=validate,
+                schema=schema,
             )
             artifacts[language] = self._localized_artifact(
                 generated, profile, language, sources

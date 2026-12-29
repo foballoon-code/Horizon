@@ -160,6 +160,8 @@ def _chat_response_text(response: Any, model: str, max_tokens: int) -> str:
 class AIClient(ABC):
     """Abstract base class for AI clients."""
 
+    supports_json_schema = False
+
     @abstractmethod
     async def complete(
         self,
@@ -438,6 +440,8 @@ class AzureOpenAIClient(_OpenAIChatClient):
 class GeminiClient(AIClient):
     """Client for Google Gemini models."""
 
+    supports_json_schema = True
+
     def __init__(self, config: AIConfig):
         """Initialize Gemini client.
 
@@ -452,6 +456,10 @@ class GeminiClient(AIClient):
 
         base_url = (config.base_url or "").strip() or None
         self.client = genai.Client(api_key=api_key, http_options=types.HttpOptions(base_url=base_url))
+        self._timeout = float(os.getenv("HORIZON_GEMINI_TIMEOUT", _GEMINI_TIMEOUT_SECONDS))
+        self._interval = float(os.getenv("HORIZON_GEMINI_INTERVAL", "0"))
+        self._next_request = 0.0
+        self._rate_lock = asyncio.Lock()
         self.model = config.model
         self.temperature = config.temperature
         self.max_tokens = config.max_tokens
@@ -462,6 +470,8 @@ class GeminiClient(AIClient):
         user: str,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        *,
+        response_json_schema: dict | None = None,
     ) -> str:
         """Generate completion using Gemini.
 
@@ -477,6 +487,14 @@ class GeminiClient(AIClient):
         temperature = self.temperature if temperature is None else temperature
         max_tokens = self.max_tokens if max_tokens is None else max_tokens
 
+        # Pace starts per model, including planning, repairs and fallback calls.
+        if self._interval > 0:
+            loop = asyncio.get_running_loop()
+            async with self._rate_lock:
+                delay = self._next_request - loop.time()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                self._next_request = loop.time() + self._interval
         request = self.client.aio.models.generate_content(
             model=self.model,
             contents=user,
@@ -484,13 +502,14 @@ class GeminiClient(AIClient):
                 system_instruction=system,
                 temperature=temperature,
                 max_output_tokens=max_tokens,
-                response_mime_type="application/json"
+                response_mime_type="application/json",
+                response_json_schema=response_json_schema,
             )
         )
         try:
-            response = await asyncio.wait_for(request, _GEMINI_TIMEOUT_SECONDS)
+            response = await asyncio.wait_for(request, self._timeout)
         except TimeoutError:
-            raise httpx.ReadTimeout(f"Gemini did not answer within {_GEMINI_TIMEOUT_SECONDS} seconds") from None
+            raise httpx.ReadTimeout(f"Gemini did not answer within {self._timeout:g} seconds") from None
         usage = getattr(response, "usage_metadata", None)
         candidates = getattr(response, "candidates", None)
         if candidates:
@@ -670,6 +689,7 @@ class ChainedAIClient(AIClient):
         client_factory: Optional[Any] = None,
     ):
         self.configs = configs
+        self.supports_json_schema = all(c.provider == AIProvider.GEMINI for c in configs)
         self._client_factory = client_factory or _create_single_client
         self._client_cache: Dict[int, AIClient] = {}
         # Allow tests to inject pre-built clients directly
@@ -688,12 +708,15 @@ class ChainedAIClient(AIClient):
         user: str,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        *,
+        response_json_schema: dict | None = None,
     ) -> str:
         last_error: Optional[Exception] = None
+        options = {"response_json_schema": response_json_schema} if response_json_schema else {}
         for i in range(len(self.configs)):
             try:
                 client = self._get_client(i)
-                result = await client.complete(system, user, temperature, max_tokens)
+                result = await client.complete(system, user, temperature, max_tokens, **options)
                 if not result or not result.strip():
                     raise ValueError("Empty response from provider")
                 return result
