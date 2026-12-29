@@ -20,7 +20,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
-      pages: write
       contents: write  # Needed to commit changes
 
     steps:
@@ -79,9 +78,3 @@ jobs:
           commit_message: "📝 Daily Summary: ${{ env.DATE }}"
           publish_branch: gh-pages
           enable_jekyll: true
-
-      # GITHUB_TOKEN pushes to the publishing branch do not trigger a Pages build.
-      - name: Request a build from the configured Pages branch
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --jq .status

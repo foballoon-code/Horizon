@@ -10,7 +10,6 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     permissions:
-      pages: write
       contents: write
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -36,9 +35,3 @@ jobs:
           keep_files: true
           publish_branch: gh-pages
           enable_jekyll: true
-
-      # GITHUB_TOKEN pushes to the publishing branch do not trigger a Pages build.
-      - name: Request a build from the configured Pages branch
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --jq .status
